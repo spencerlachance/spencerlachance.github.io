@@ -49,20 +49,30 @@ async function handleSearch(request, env, url) {
 		return json({ error: "Spotify auth failed" }, 502);
 	}
 
+	// Spotify's top result is often a cover or a same-named release, so hand back a
+	// handful for the browser to check.
 	const searchRes = await fetch(
-		"https://api.spotify.com/v1/search?" + new URLSearchParams({ q, type, limit: "1" }),
+		"https://api.spotify.com/v1/search?" + new URLSearchParams({ q, type, limit: "10" }),
 		{ headers: { "Authorization": "Bearer " + token } }
 	);
 	if (!searchRes.ok) return json({ error: "Spotify search failed: " + searchRes.status }, 502);
 
 	const data = await searchRes.json();
-	const item = type === "album"
-		? (data.albums && data.albums.items && data.albums.items[0])
-		: (data.tracks && data.tracks.items && data.tracks.items[0]);
-	const spotifyUrl = (item && item.external_urls && item.external_urls.spotify) || null;
-	const images = (item && (type === "album" ? item.images : item.album && item.album.images)) || [];
+	const page = type === "album" ? data.albums : data.tracks;
+	const candidates = ((page && page.items) || []).filter(Boolean).map((item) => {
+		const images = (type === "album" ? item.images : item.album && item.album.images) || [];
+		return {
+			url: (item.external_urls && item.external_urls.spotify) || null,
+			title: item.name || "",
+			artists: (item.artists || []).map((a) => a.name),
+			artwork: (images[1] || images[0] || {}).url || null,
+		};
+	}).filter((c) => c.url);
 
-	return json({ url: spotifyUrl, artwork: (images[1] || images[0] || {}).url || null });
+	// url and artwork at the top level keep the page that's already live working
+	// until its candidate-checking replacement is published.
+	const top = candidates[0] || {};
+	return json({ url: top.url || null, artwork: top.artwork || null, candidates });
 }
 
 /* ---------- Spotify track/album metadata ---------- */
@@ -97,6 +107,17 @@ async function handleSpotifyMeta(env, url) {
 
 /* ---------- YouTube ---------- */
 
+// The Data API HTML-escapes snippet text ("Don&#39;t Stop"). &amp; goes last so
+// that an escaped "&amp;#39;" doesn't get decoded twice.
+function decodeEntities(s) {
+	return String(s || "")
+		.replace(/&#39;/g, "'")
+		.replace(/&quot;/g, '"')
+		.replace(/&lt;/g, "<")
+		.replace(/&gt;/g, ">")
+		.replace(/&amp;/g, "&");
+}
+
 async function handleYoutubeSearch(env, url) {
 	const q = url.searchParams.get("q");
 	if (!q) return json({ error: "Missing q parameter" }, 400);
@@ -105,8 +126,8 @@ async function handleYoutubeSearch(env, url) {
 	// search.list costs 100 quota units against a 10,000/day default — that's only
 	// 100 searches a day, so cache every lookup aggressively.
 	const cache = caches.default;
-	// v2: entries cached before artwork was added to the response have none.
-	const cacheKey = new Request("https://internal/youtube-search?v=2&q=" + encodeURIComponent(q));
+	// v3: entries cached before title and channel were added to the response have neither.
+	const cacheKey = new Request("https://internal/youtube-search?v=3&q=" + encodeURIComponent(q));
 	const cached = await cache.match(cacheKey);
 	if (cached) {
 		return new Response(cached.body, {
@@ -127,10 +148,13 @@ async function handleYoutubeSearch(env, url) {
 	const data = await res.json();
 	const item = data.items && data.items[0];
 	const videoId = item && item.id && item.id.videoId;
-	const thumbs = (item && item.snippet && item.snippet.thumbnails) || {};
+	const snippet = (item && item.snippet) || {};
+	const thumbs = snippet.thumbnails || {};
 	const thumb = thumbs.high || thumbs.medium || thumbs.default;
 	const body = JSON.stringify({
 		url: videoId ? "https://www.youtube.com/watch?v=" + videoId : null,
+		title: videoId ? decodeEntities(snippet.title) : null,
+		channel: videoId ? decodeEntities(snippet.channelTitle) : null,
 		artwork: videoId && thumb ? thumb.url : null,
 	});
 

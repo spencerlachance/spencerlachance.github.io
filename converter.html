@@ -55,9 +55,7 @@
 		if (/open\.spotify\.com\/playlist\//.test(url)) return { service: "spotify", type: "playlist" };
 		if (/music\.apple\.com\//.test(url)) {
 			if (/\/playlist\//.test(url)) return { service: "apple", type: "playlist" };
-			var trackId = null;
-			try { trackId = new URL(url).searchParams.get("i"); } catch (e) {}
-			return { service: "apple", type: trackId ? "track" : "album" };
+			return { service: "apple", type: parseAppleIds(url).trackId ? "track" : "album" };
 		}
 		if (/^https?:\/\/(www\.|music\.)?youtube\.com\/watch/.test(url) || /^https?:\/\/youtu\.be\//.test(url)) {
 			return { service: "youtube", type: "track" };
@@ -132,10 +130,12 @@
 	function parseAppleIds(url) {
 		try {
 			var u = new URL(url);
-			var trackId = u.searchParams.get("i");
 			var parts = u.pathname.split("/").filter(Boolean);
 			var pathId = /^\d+$/.test(parts[parts.length - 1]) ? parts[parts.length - 1] : null;
-			return { trackId: trackId, albumId: pathId };
+			// Songs come as /album/<slug>/<albumId>?i=<trackId> or /song/<slug>/<trackId>.
+			// Anchored so that an album named "Song" (/album/song/<id>) stays an album.
+			if (/^\/([a-z]{2}\/)?song\//.test(u.pathname)) return { trackId: pathId, albumId: null };
+			return { trackId: u.searchParams.get("i"), albumId: pathId };
 		} catch (e) { return {}; }
 	}
 
@@ -159,18 +159,68 @@
 		});
 	}
 
-	function searchApple(title, artist, type) {
+	function itunesSearch(title, artist, entity) {
 		var term = encodeURIComponent(artist ? title + " " + artist : title);
-		var entity = type === "album" ? "album" : "song";
-		return fetch("https://itunes.apple.com/search?term=" + term + "&entity=" + entity + "&limit=1")
+		return fetch("https://itunes.apple.com/search?term=" + term + "&entity=" + entity + "&limit=50")
 			.then(function (r) { return r.json(); })
-			.then(function (d) {
-				if (!d.results || !d.results[0]) return null;
-				var res = d.results[0];
-				var url = type === "album" ? res.collectionViewUrl : res.trackViewUrl;
-				if (!url) return null;
-				return { url: url, artwork: res.artworkUrl100 ? res.artworkUrl100.replace("100x100bb", "300x300bb") : null };
+			.then(function (d) { return d.results || []; });
+	}
+
+	// Search services rank loosely — iTunes answers "Awesome Heathers" with Awesome
+	// Brothers — so nothing is taken on rank alone. Closeness of title decides, so that
+	// "Déjà Vu" finds the studio cut before "Déjà Vu [Homecoming Live]", and the
+	// service's order only breaks ties. Sources disagree on joining artists ("A, B" vs
+	// "A & B"), so compare the first.
+	function bestMatch(items, nameOf, artistsOf, title, artist) {
+		function closeness(item) {
+			var name = nameOf(item);
+			if (normalizeName(cleanTitle(name)) === normalizeName(cleanTitle(title))) return 0;
+			return coreTitle(name) === coreTitle(title) ? 1 : 2;
+		}
+		return items.filter(function (item) {
+			var name = nameOf(item);
+			if (IMPOSTOR_RE.test(name) && !IMPOSTOR_RE.test(title)) return false;
+			return titleMatches(title, name) && artistMatches(primaryArtist(artist), artistsOf(item));
+		}).sort(function (a, b) { return closeness(a) - closeness(b); })[0] || null;
+	}
+
+	function pickApple(results, nameField, urlField, title, artist) {
+		var res = bestMatch(
+			results.filter(function (r) { return r[urlField]; }),
+			function (r) { return r[nameField]; },
+			function (r) { return [r.artistName]; },
+			title, artist
+		);
+		if (!res) return null;
+		return {
+			url: res[urlField],
+			albumId: res.collectionId,
+			title: res[nameField],
+			artist: res.artistName,
+			artwork: res.artworkUrl100 ? res.artworkUrl100.replace("100x100bb", "300x300bb") : null
+		};
+	}
+
+	function searchApple(title, artist, type) {
+		if (type !== "album") {
+			return itunesSearch(title, artist, "song").then(function (results) {
+				return pickApple(results, "trackName", "trackViewUrl", title, artist);
+			}).catch(function () { return null; });
+		}
+		return itunesSearch(title, artist, "album").then(function (results) {
+			var hit = pickApple(results, "collectionName", "collectionViewUrl", title, artist);
+			if (hit) return hit;
+			// Album search can miss an album outright while its tracks still come up
+			// in song search, and each track names the album it belongs to. A track's
+			// collectionViewUrl opens on that track, so look the album itself up.
+			return itunesSearch(title, artist, "song").then(function (songs) {
+				var viaTrack = pickApple(songs, "collectionName", "collectionViewUrl", title, artist);
+				if (!viaTrack) return null;
+				return itunesJsonp(viaTrack.albumId, "album").then(function (d) {
+					return pickApple(d.results || [], "collectionName", "collectionViewUrl", title, artist);
+				});
 			});
+		}).catch(function () { return null; });
 	}
 
 	function spotifySearchUrl(title, artist) {
@@ -180,13 +230,32 @@
 	// Update this after deploying the Cloudflare Worker
 	var SPOTIFY_WORKER_URL = "https://spotify-search.spencerlachance25.workers.dev";
 
+	// Free text first; if nothing it returns checks out, a field-scoped search can
+	// still surface a release that popular same-named songs had pushed off the page.
 	function searchSpotify(title, artist, type) {
-		var q = artist ? title + " " + artist : title;
-		var qs = "?q=" + encodeURIComponent(q) + "&type=" + encodeURIComponent(type);
-		return fetch(SPOTIFY_WORKER_URL + qs)
-			.then(function (r) { return r.ok ? r.json() : null; })
-			.then(function (d) { return d && d.url ? { url: d.url, artwork: d.artwork || null } : null; })
-			.catch(function () { return null; });
+		var primary = primaryArtist(artist || "");
+		var attempts = [
+			artist ? title + " " + artist : title,
+			(type === "album" ? "album:" : "track:") + quote(cleanTitle(title) || title) + (primary ? " artist:" + quote(primary) : "")
+		];
+
+		function attempt(i) {
+			if (i >= attempts.length) return Promise.resolve(null);
+			var qs = "?q=" + encodeURIComponent(attempts[i]) + "&type=" + encodeURIComponent(type);
+			return fetch(SPOTIFY_WORKER_URL + qs)
+				.then(function (r) { return r.ok ? r.json() : null; })
+				.then(function (d) {
+					var hit = bestMatch(
+						(d && d.candidates) || [],
+						function (c) { return c.title; },
+						function (c) { return c.artists || []; },
+						title, artist
+					);
+					if (!hit) return attempt(i + 1);
+					return { url: hit.url, title: hit.title, artist: (hit.artists || []).join(", "), artwork: hit.artwork };
+				});
+		}
+		return attempt(0).catch(function () { return null; });
 	}
 
 	function youtubeSearchUrl(title, artist) {
@@ -199,26 +268,43 @@
 		var q = artist ? title + " " + artist : title;
 		return fetch(SPOTIFY_WORKER_URL + "/youtube-search?q=" + encodeURIComponent(q))
 			.then(function (r) { return r.ok ? r.json() : null; })
-			.then(function (d) { return d && d.url ? { url: d.url, artwork: d.artwork || null } : null; })
+			.then(function (d) {
+				if (!d || !d.url) return null;
+				var parsed = parseYoutubeTitle({ title: d.title, author_name: d.channel });
+				return { url: d.url, title: parsed.title, artist: parsed.artist, artwork: d.artwork || null };
+			})
 			.catch(function () { return null; });
 	}
 
-	// Each target shows the matched item's own artwork. A search-link fallback has
-	// no matched item, so it gets the blank placeholder rather than the source art.
+	// Each target shows the matched item's own title, artist, and artwork, so a bad
+	// match is visible rather than dressed up in the source's details. A search-link
+	// fallback has no matched item: it shows what was searched for, with the blank
+	// placeholder rather than the source art.
+	function targetResult(service, hit, fallbackUrl, meta) {
+		return {
+			service: service,
+			url: hit ? hit.url : fallbackUrl,
+			title: (hit && hit.title) || meta.title,
+			artist: (hit && hit.artist) || meta.artist,
+			artwork: hit ? hit.artwork : null,
+			matchedBy: hit ? "exact" : "search"
+		};
+	}
+
 	function buildTarget(targetService, meta, type) {
 		if (targetService === "apple") {
 			return searchApple(meta.title, meta.artist, type).then(function (hit) {
 				var fallbackUrl = "https://music.apple.com/search#" + encodeURIComponent(meta.artist ? meta.title + " " + meta.artist : meta.title);
-				return { service: "apple", url: hit ? hit.url : fallbackUrl, title: meta.title, artist: meta.artist, artwork: hit ? hit.artwork : null, matchedBy: hit ? "exact" : "search" };
+				return targetResult("apple", hit, fallbackUrl, meta);
 			});
 		}
 		if (targetService === "spotify") {
 			return searchSpotify(meta.title, meta.artist, type).then(function (hit) {
-				return { service: "spotify", url: hit ? hit.url : spotifySearchUrl(meta.title, meta.artist), title: meta.title, artist: meta.artist, artwork: hit ? hit.artwork : null, matchedBy: hit ? "exact" : "search" };
+				return targetResult("spotify", hit, spotifySearchUrl(meta.title, meta.artist), meta);
 			});
 		}
 		return searchYoutube(meta.title, meta.artist).then(function (hit) {
-			return { service: "youtube", url: hit ? hit.url : youtubeSearchUrl(meta.title, meta.artist), title: meta.title, artist: meta.artist, artwork: hit ? hit.artwork : null, matchedBy: hit ? "exact" : "search" };
+			return targetResult("youtube", hit, youtubeSearchUrl(meta.title, meta.artist), meta);
 		});
 	}
 
@@ -501,7 +587,7 @@
 			.normalize("NFD").replace(/[̀-ͯ]/g, "")
 			.replace(/[’'`]/g, "")
 			.replace(/&/g, " and ")
-			.replace(/[^a-z0-9]+/g, " ")
+			.replace(/[^\p{L}\p{M}\p{N}]+/gu, " ")
 			.trim();
 	}
 
