@@ -1,0 +1,138 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+	<title>Ted</title>
+	<meta charset="utf-8"/>
+	<meta name="viewport" content="width=device-width, initial-scale=1">
+	<link href="https://fonts.googleapis.com/css?family=Merriweather|Sunflower:300,500&display=swap" rel="stylesheet">
+	<link rel="stylesheet" type="text/css" href="css/ted.css">
+</head>
+<body class="empty">
+<header class="ted-top">
+	<span class="ted-name">Ted</span>
+	<button id="ted-new" class="ted-new" type="button">New chat</button>
+</header>
+<main id="ted-scroll" class="ted-scroll">
+	<h1 class="ted-hello">What can Ted help with?</h1>
+	<div id="ted-log" class="ted-log" role="log" aria-label="Conversation with Ted"></div>
+</main>
+<form id="ted-form" class="ted-form">
+	<div class="ted-box">
+		<textarea id="ted-input" rows="1" placeholder="Ask Ted anything" aria-label="Message Ted" autofocus></textarea>
+		<button id="ted-send" class="ted-send" type="submit" aria-label="Send" disabled>
+			<svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 19V5M5 12l7-7 7 7"/></svg>
+		</button>
+	</div>
+	<p class="ted-fine">Ted can make mistakes.</p>
+</form>
+
+<script src="ted-responses.js"></script>
+<script>
+(function () {
+	var log = document.getElementById("ted-log");
+	var scroller = document.getElementById("ted-scroll");
+	var form = document.getElementById("ted-form");
+	var input = document.getElementById("ted-input");
+	var send = document.getElementById("ted-send");
+	var reducedMotion = window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+
+	var busy = false;
+	var timer = null;
+	var lastIndex = -1;
+
+	// Random pick that never gives the same response twice in a row.
+	function pickResponse() {
+		var all = typeof TED_RESPONSES === "undefined" ? [] : TED_RESPONSES;
+		if (!all.length) return "Ted has nothing to say yet.";
+		var i = Math.floor(Math.random() * all.length);
+		if (i === lastIndex && all.length > 1) {
+			i = (i + 1 + Math.floor(Math.random() * (all.length - 1))) % all.length;
+		}
+		lastIndex = i;
+		return all[i];
+	}
+
+	function refresh() {
+		send.disabled = busy || !input.value.trim();
+		input.style.height = "auto";
+		input.style.height = input.scrollHeight + "px";
+	}
+
+	function addMessage(who, text) {
+		var el = document.createElement("div");
+		el.className = "ted-msg " + who;
+		el.textContent = text;
+		log.appendChild(el);
+		scroller.scrollTop = scroller.scrollHeight;
+		return el;
+	}
+
+	function finish(el) {
+		el.removeAttribute("aria-busy");
+		busy = false;
+		refresh();
+	}
+
+	function reply() {
+		var el = addMessage("ted", "");
+		el.setAttribute("aria-busy", "true");
+		el.innerHTML = '<span class="ted-dots" aria-label="Ted is thinking"><i></i><i></i><i></i></span>';
+		scroller.scrollTop = scroller.scrollHeight;
+
+		timer = setTimeout(function () {
+			var text = pickResponse();
+			if (reducedMotion) {
+				el.textContent = text;
+				scroller.scrollTop = scroller.scrollHeight;
+				finish(el);
+				return;
+			}
+			var chunks = text.match(/\s*\S+\s*/g) || [text];
+			el.textContent = "";
+			(function next() {
+				// Only follow the text if the reader hasn't scrolled up.
+				var atBottom = scroller.scrollHeight - scroller.scrollTop - scroller.clientHeight < 60;
+				el.textContent += chunks.shift();
+				if (atBottom) scroller.scrollTop = scroller.scrollHeight;
+				if (chunks.length) timer = setTimeout(next, 25 + Math.random() * 60);
+				else finish(el);
+			})();
+		}, 700 + Math.random() * 1100);
+	}
+
+	form.addEventListener("submit", function (e) {
+		e.preventDefault();
+		var text = input.value.trim();
+		if (busy || !text) return;
+		busy = true;
+		document.body.classList.remove("empty");
+		input.value = "";
+		refresh();
+		addMessage("user", text);
+		reply();
+		input.focus();
+	});
+
+	input.addEventListener("input", refresh);
+	input.addEventListener("keydown", function (e) {
+		if (e.key === "Enter" && !e.shiftKey && !e.isComposing) {
+			e.preventDefault();
+			form.requestSubmit();
+		}
+	});
+
+	document.getElementById("ted-new").addEventListener("click", function () {
+		clearTimeout(timer);
+		busy = false;
+		log.textContent = "";
+		input.value = "";
+		document.body.classList.add("empty");
+		refresh();
+		input.focus();
+	});
+
+	refresh();
+})();
+</script>
+</body>
+</html>
