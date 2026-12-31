@@ -1,0 +1,228 @@
+<!DOCTYPE html>
+<html>
+<head>
+<meta charset="utf-8">
+<title>Converter tests</title>
+<style>
+	body { font: 14px/1.5 system-ui, sans-serif; margin: 2rem; color: #222; }
+	h1 { font-size: 1.3rem; margin: 0 0 .25rem; }
+	p { margin: 0 0 1rem; color: #555; }
+	table { border-collapse: collapse; width: 100%; }
+	th, td { text-align: left; padding: .45rem .6rem; border-bottom: 1px solid #ddd; vertical-align: top; }
+	th { font-weight: 600; }
+	code { font-size: 12px; word-break: break-all; }
+	.pass { color: #137333; font-weight: 600; }
+	.fail { color: #b3261e; font-weight: 600; }
+	.run { color: #666; }
+	#summary { margin-top: 1rem; font-weight: 600; }
+	iframe { width: 1px; height: 1px; border: 0; position: absolute; left: -9999px; }
+</style>
+</head>
+<body>
+<h1>Converter tests</h1>
+<p>Runs each link through the real <code>converter.html</code> (live Worker and iTunes APIs) and checks the link it produces on the other service.
+Serve the site root (e.g. <code>python -m http.server 8000</code>) and open <code>/tests/converter.test.html</code>.</p>
+<table>
+	<thead><tr><th>Case</th><th>From</th><th>Expected ID</th><th>Got</th><th>Result</th></tr></thead>
+	<tbody id="rows"></tbody>
+</table>
+<div id="summary" class="run">Running&hellip;</div>
+
+<script>
+(function () {
+	// Each case pastes `from` and checks the link the converter gives for the `to`
+	// service. `expect` lists the IDs that count as correct: for Apple Music the
+	// track (?i=) or, for albums, the album ID; for Spotify the track or album ID.
+	var CASES = [
+		{
+			name: "Track missing from iTunes title search, on the album Spotify names (Spotify → Apple)",
+			// iTunes song search can't find "Amoin souba" by John Johngos at all; the
+			// converter has to go through the artist's catalog. He has it on a 1998
+			// single and on two copies of "Best of John Johngos" — Spotify's is the
+			// Best of, and either copy of that album is right; the single is not.
+			from: "https://open.spotify.com/track/5G3mAn81KxsUqm8Nx1vVfV",
+			to: "apple",
+			expect: ["526818395", "975907731"],
+			wrong: { "615211554": "Djandê - Single (1998), not the Best of album" }
+		},
+		{
+			// Both Apple copies of "Best of John Johngos" are the one Spotify track.
+			name: "Track missing from iTunes title search, first Best of copy (Apple → Spotify)",
+			from: "https://music.apple.com/us/album/amoin-souba/975907258?i=975907731",
+			to: "spotify",
+			expect: ["5G3mAn81KxsUqm8Nx1vVfV"]
+		},
+		{
+			name: "Track missing from iTunes title search, second Best of copy (Apple → Spotify)",
+			from: "https://music.apple.com/us/album/amoin-souba/526818345?i=526818395",
+			to: "spotify",
+			expect: ["5G3mAn81KxsUqm8Nx1vVfV"]
+		},
+		{
+			name: "Japanese names on Spotify, English names in the US Apple store (Spotify → Apple)",
+			// Spotify: "マスク" on "アルファベータ vs. ラムダ"; US Apple: "Mask" on
+			// "Alpha-beta vs. Lambda". Found via the Japanese storefront, linked in the US one.
+			from: "https://open.spotify.com/track/5kwoTeBj1tIsCyipJCCZI9",
+			to: "apple",
+			expect: ["264694132"],
+			usPath: true
+		},
+		{
+			name: "English names in the US Apple store, Japanese names on Spotify (Apple → Spotify)",
+			from: "https://music.apple.com/us/album/mask/264694003?i=264694132",
+			to: "spotify",
+			expect: ["5kwoTeBj1tIsCyipJCCZI9"]
+		},
+		{
+			name: "Same title as a far more popular song (Spotify → Apple)",
+			// Searching "Die Young" alone finds Kesha's; this is Lil Texas's.
+			from: "https://open.spotify.com/track/1kWp3aDjFkJgGEWnCtRxi6",
+			to: "apple",
+			expect: ["1818893086"]
+		},
+		{
+			name: "Same title as a far more popular song (Apple → Spotify)",
+			from: "https://music.apple.com/us/album/die-young/1818893085?i=1818893086",
+			to: "spotify",
+			expect: ["1kWp3aDjFkJgGEWnCtRxi6"]
+		},
+		{
+			name: "Album whose title is also a common word (Spotify → Apple)",
+			// "Awesome" by Heathers: iTunes ranks other artists' albums, like Awesome
+			// Brothers, above it.
+			from: "https://open.spotify.com/album/57oQdezrz5wZM4nAJBVqmj",
+			to: "apple",
+			expect: ["6803802280"]
+		},
+		{
+			name: "Album whose title is also a common word (Apple → Spotify)",
+			from: "https://music.apple.com/us/album/awesome/6803802280",
+			to: "spotify",
+			expect: ["57oQdezrz5wZM4nAJBVqmj"]
+		},
+		{
+			name: "Ordinary song, regression check (Spotify → Apple)",
+			from: "https://open.spotify.com/track/4uLU6hMCjMI75M1A2tKUQC",
+			to: "apple",
+			expect: ["1559885421"]
+		},
+		{
+			name: "Ordinary song, regression check (Apple → Spotify)",
+			// Spotify has "Whenever You Need Somebody" twice (released 1987-11-12 and
+			// 1987-11-16, same length, both playable); either copy of the track is right.
+			from: "https://music.apple.com/us/album/never-gonna-give-you-up/1559885420?i=1559885421",
+			to: "spotify",
+			expect: ["4uLU6hMCjMI75M1A2tKUQC", "4PTG3Z6ehGkBFwjybzWkR8"]
+		}
+	];
+
+	var HOSTS = { apple: "music.apple.com", spotify: "open.spotify.com" };
+
+	function linkId(service, u) {
+		if (service === "spotify") return (u.pathname.match(/\/(?:track|album)\/([A-Za-z0-9]+)/) || [])[1];
+		return u.searchParams.get("i") ||
+			(u.pathname.match(/\/song\/[^/]+\/(\d+)/) || [])[1] ||
+			(u.pathname.match(/\/album\/[^/]+\/(\d+)/) || [])[1];
+	}
+
+	var TIMEOUT_MS = 30000;
+	var rows = document.getElementById("rows");
+
+	function esc(s) {
+		return String(s).replace(/[&<>"]/g, function (c) { return { "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" }[c]; });
+	}
+
+	function addRow(c) {
+		var tr = document.createElement("tr");
+		tr.innerHTML = "<td>" + esc(c.name) + "</td><td><code>" + esc(c.from) + "</code></td><td><code>" +
+			esc(c.expect.join(" or ")) + "</code></td><td class=got>&hellip;</td><td class='result run'>running</td>";
+		rows.appendChild(tr);
+		return tr;
+	}
+
+	function sleep(ms) { return new Promise(function (r) { setTimeout(r, ms); }); }
+
+	// Load a fresh converter for each case so no state carries over between them.
+	function loadConverter() {
+		return new Promise(function (resolve, reject) {
+			var frame = document.createElement("iframe");
+			frame.onload = function () { resolve(frame); };
+			frame.onerror = function () { reject(new Error("could not load converter.html")); };
+			frame.src = "../converter.html";
+			document.body.appendChild(frame);
+		});
+	}
+
+	function convert(frame, link, to) {
+		var doc = frame.contentDocument;
+		var input = doc.getElementById("cx-url");
+		var button = doc.getElementById("cx-go");
+		if (!input || !button) return Promise.reject(new Error("converter page has no #cx-url / #cx-go"));
+		input.value = link;
+		button.click();
+
+		var started = Date.now();
+		function poll() {
+			// The converter disables the button while it works and re-enables it when
+			// the results (or an error) are on the page.
+			if (!button.disabled && Date.now() - started > 300) {
+				var target = Array.prototype.filter.call(doc.querySelectorAll("a[href]"), function (a) {
+					return a.hostname === HOSTS[to];
+				})[0];
+				return Promise.resolve({ link: target ? target.href : null, status: doc.getElementById("cx-status").innerText.trim() });
+			}
+			if (Date.now() - started > TIMEOUT_MS) return Promise.reject(new Error("timed out after " + TIMEOUT_MS / 1000 + "s"));
+			return sleep(200).then(poll);
+		}
+		return sleep(50).then(poll);
+	}
+
+	function check(c, out) {
+		var label = c.to === "apple" ? "Apple Music" : "Spotify";
+		if (!out.link) return { ok: false, why: "no " + label + " link on the page" + (out.status ? " (" + out.status.slice(0, 120) + ")" : "") };
+		var u = new URL(out.link);
+		if (/\/search/.test(u.pathname)) return { ok: false, why: "fell back to a " + label + " search link" };
+		var id = linkId(c.to, u);
+		if (c.wrong && c.wrong[id]) return { ok: false, why: "matched " + id + ": " + c.wrong[id] };
+		if (c.expect.indexOf(id) === -1) return { ok: false, why: "matched " + (id || "?") + ", expected " + c.expect.join(" or ") };
+		if (c.usPath && !/^\/us\//.test(u.pathname)) return { ok: false, why: "right track but not a US store link" };
+		return { ok: true, why: "" };
+	}
+
+	var results = [];
+
+	function runCase(c) {
+		var tr = addRow(c);
+		var frame;
+		return loadConverter().then(function (f) {
+			frame = f;
+			return convert(frame, c.from, c.to);
+		}).then(function (out) {
+			var r = check(c, out);
+			tr.querySelector(".got").innerHTML = "<code>" + esc(out.link || "—") + "</code>";
+			return r;
+		}).catch(function (e) {
+			return { ok: false, why: e.message || String(e) };
+		}).then(function (r) {
+			var cell = tr.querySelector(".result");
+			cell.className = "result " + (r.ok ? "pass" : "fail");
+			cell.textContent = r.ok ? "pass" : "fail: " + r.why;
+			results.push({ name: c.name, ok: r.ok, why: r.why });
+			if (frame) frame.remove();
+		});
+	}
+
+	// One at a time: the cases share the browser's iTunes rate limit.
+	CASES.reduce(function (chain, c) { return chain.then(function () { return runCase(c); }); }, Promise.resolve())
+		.then(function () {
+			var passed = results.filter(function (r) { return r.ok; }).length;
+			var summary = document.getElementById("summary");
+			summary.className = passed === results.length ? "pass" : "fail";
+			summary.textContent = passed + " of " + results.length + " passed";
+			// For anything driving this page from outside (a browser automation script).
+			window.testResults = { done: true, passed: passed, total: results.length, results: results };
+		});
+})();
+</script>
+</body>
+</html>
