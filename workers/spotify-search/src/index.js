@@ -102,6 +102,10 @@ async function handleSpotifyMeta(env, url) {
 		title: item.name || "",
 		artist: (item.artists || []).map((a) => a.name).join(", "),
 		artwork: (images[1] || images[0] || {}).url || null,
+		// An artist can have the same song on a single, an album, and a reissue; the
+		// album and length let the browser pick the same release on Apple Music.
+		album: m[1] === "track" ? (item.album && item.album.name) || "" : "",
+		durationMs: m[1] === "track" ? item.duration_ms || null : null,
 	});
 }
 

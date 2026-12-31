@@ -74,7 +74,7 @@
 			})
 			.then(function (d) {
 				if (!d.title) throw new Error("meta lookup failed");
-				return { title: d.title, artist: d.artist || "", artwork: d.artwork };
+				return { title: d.title, artist: d.artist || "", artwork: d.artwork, album: d.album || "", durationMs: d.durationMs || null };
 			})
 			.catch(function () {
 				return fetch("https://open.spotify.com/oembed?url=" + encodeURIComponent(url))
@@ -110,7 +110,8 @@
 			.then(parseYoutubeTitle);
 	}
 
-	function itunesJsonp(id, entity) {
+	// country picks the storefront (iTunes defaults to the US one).
+	function itunesJsonp(id, entity, limit, country) {
 		return new Promise(function (resolve, reject) {
 			var cb = "_itcb_" + Math.random().toString(36).slice(2);
 			var script = document.createElement("script");
@@ -122,7 +123,7 @@
 			}
 			window[cb] = function (data) { cleanup(); resolve(data); };
 			script.onerror = function () { cleanup(); reject(new Error("load error")); };
-			script.src = "https://itunes.apple.com/lookup?id=" + id + "&entity=" + (entity || "song") + "&callback=" + cb;
+			script.src = "https://itunes.apple.com/lookup?id=" + id + "&entity=" + (entity || "song") + (limit ? "&limit=" + limit : "") + (country ? "&country=" + country : "") + "&callback=" + cb;
 			document.head.appendChild(script);
 		});
 	}
@@ -154,14 +155,33 @@
 			return {
 				title: result.trackName || result.collectionName,
 				artist: result.artistName,
-				artwork: result.artworkUrl100 ? result.artworkUrl100.replace("100x100bb", "300x300bb") : null
+				artwork: result.artworkUrl100 ? result.artworkUrl100.replace("100x100bb", "300x300bb") : null,
+				appleId: id,
+				appleEntity: isAlbum ? "album" : "song"
 			};
 		});
 	}
 
-	function itunesSearch(title, artist, entity) {
+	// The US store gives a Japanese release English names ("Mask") that Spotify,
+	// which uses the local ones ("マスク"), won't match. The same ID in a local
+	// storefront carries the local names, so try those until one differs.
+	var LOCAL_STOREFRONTS = ["jp", "kr", "tw", "hk"];
+	function localAppleNames(meta, i) {
+		i = i || 0;
+		if (!meta.appleId || i >= LOCAL_STOREFRONTS.length) return Promise.resolve(null);
+		return itunesJsonp(meta.appleId, meta.appleEntity, null, LOCAL_STOREFRONTS[i]).then(function (d) {
+			var r = (d.results || []).filter(function (x) {
+				return String(meta.appleEntity === "album" ? x.collectionId : x.trackId) === String(meta.appleId);
+			})[0];
+			var title = r && (meta.appleEntity === "album" ? r.collectionName : r.trackName);
+			if (title && (title !== meta.title || r.artistName !== meta.artist)) return { title: title, artist: r.artistName };
+			return localAppleNames(meta, i + 1);
+		}).catch(function () { return localAppleNames(meta, i + 1); });
+	}
+
+	function itunesSearch(title, artist, entity, country) {
 		var term = encodeURIComponent(artist ? title + " " + artist : title);
-		return fetch("https://itunes.apple.com/search?term=" + term + "&entity=" + entity + "&limit=50")
+		return fetch("https://itunes.apple.com/search?term=" + term + "&entity=" + entity + "&limit=50" + (country ? "&country=" + country : ""))
 			.then(function (r) { return r.json(); })
 			.then(function (d) { return d.results || []; });
 	}
@@ -170,8 +190,9 @@
 	// Brothers — so nothing is taken on rank alone. Closeness of title decides, so that
 	// "Déjà Vu" finds the studio cut before "Déjà Vu [Homecoming Live]", and the
 	// service's order only breaks ties. Sources disagree on joining artists ("A, B" vs
-	// "A & B"), so compare the first.
-	function bestMatch(items, nameOf, artistsOf, title, artist) {
+	// "A & B"), so compare the first. An optional rank (lower is better) breaks
+	// ties between equally close titles before the service's order does.
+	function bestMatch(items, nameOf, artistsOf, title, artist, rank) {
 		function closeness(item) {
 			var name = nameOf(item);
 			if (normalizeName(cleanTitle(name)) === normalizeName(cleanTitle(title))) return 0;
@@ -181,46 +202,146 @@
 			var name = nameOf(item);
 			if (IMPOSTOR_RE.test(name) && !IMPOSTOR_RE.test(title)) return false;
 			return titleMatches(title, name) && artistMatches(primaryArtist(artist), artistsOf(item));
-		}).sort(function (a, b) { return closeness(a) - closeness(b); })[0] || null;
+		}).sort(function (a, b) {
+			return (closeness(a) - closeness(b)) || (rank ? rank(a) - rank(b) : 0);
+		})[0] || null;
 	}
 
-	function pickApple(results, nameField, urlField, title, artist) {
+	function sameAlbum(a, b) {
+		return !!a && !!b && coreTitle(a) === coreTitle(b);
+	}
+
+	// An artist can have the same song on a single, an album and a reissue, all
+	// with the same title. When the source names its album and length (Spotify
+	// does), prefer that album, then the closest length.
+	function releaseRank(prefer) {
+		if (!prefer || (!prefer.album && !prefer.durationMs)) return null;
+		return function (r) {
+			var albumMiss = prefer.album && !sameAlbum(r.collectionName, prefer.album) ? 1e9 : 0;
+			var lengthGap = prefer.durationMs && r.trackTimeMillis ? Math.abs(r.trackTimeMillis - prefer.durationMs) : 1e8;
+			return albumMiss + lengthGap;
+		};
+	}
+
+	function pickApple(results, nameField, urlField, title, artist, prefer) {
 		var res = bestMatch(
 			results.filter(function (r) { return r[urlField]; }),
 			function (r) { return r[nameField]; },
 			function (r) { return [r.artistName]; },
-			title, artist
+			title, artist, releaseRank(prefer)
 		);
 		if (!res) return null;
 		return {
 			url: res[urlField],
+			trackId: res.trackId,
 			albumId: res.collectionId,
+			album: res.collectionName,
 			title: res[nameField],
 			artist: res.artistName,
 			artwork: res.artworkUrl100 ? res.artworkUrl100.replace("100x100bb", "300x300bb") : null
 		};
 	}
 
-	function searchApple(title, artist, type) {
+	// iTunes' search index misses some tracks by title outright ("Amoin souba" by John
+	// Johngos returns nothing, with or without the artist) even though the artist is
+	// indexed and the track is in their catalog. So as a last resort, find the artist
+	// and check their whole catalog.
+	function searchAppleViaArtist(title, artist, entity, nameField, urlField, prefer, country) {
+		var primary = primaryArtist(artist || "");
+		if (!primary) return Promise.resolve(null);
+		return fetch("https://itunes.apple.com/search?term=" + encodeURIComponent(primary) + "&entity=musicArtist&limit=5" + (country ? "&country=" + country : ""))
+			.then(function (r) { return r.json(); })
+			.then(function (d) {
+				var artists = (d.results || []).filter(function (a) {
+					return a.artistId && normalizeName(a.artistName) === normalizeName(primary);
+				});
+				function next(i) {
+					if (i >= artists.length) return null;
+					return itunesJsonp(artists[i].artistId, entity, 200, country).then(function (cat) {
+						return pickApple(cat.results || [], nameField, urlField, title, artist, prefer) || next(i + 1);
+					});
+				}
+				return next(0);
+			});
+	}
+
+	function searchAppleIn(title, artist, type, prefer, country) {
 		if (type !== "album") {
-			return itunesSearch(title, artist, "song").then(function (results) {
-				return pickApple(results, "trackName", "trackViewUrl", title, artist);
+			return itunesSearch(title, artist, "song", country).then(function (results) {
+				var hit = pickApple(results, "trackName", "trackViewUrl", title, artist, prefer);
+				// Search may surface only some of the artist's releases of the song; if
+				// none is on the source's album, their catalog may have it.
+				if (hit && (!prefer || !prefer.album || sameAlbum(hit.album, prefer.album))) return hit;
+				return searchAppleViaArtist(title, artist, "song", "trackName", "trackViewUrl", prefer, country)
+					.catch(function () { return null; })
+					.then(function (viaArtist) {
+						if (viaArtist && (!hit || sameAlbum(viaArtist.album, prefer.album))) return viaArtist;
+						return hit;
+					});
 			}).catch(function () { return null; });
 		}
-		return itunesSearch(title, artist, "album").then(function (results) {
+		return itunesSearch(title, artist, "album", country).then(function (results) {
 			var hit = pickApple(results, "collectionName", "collectionViewUrl", title, artist);
 			if (hit) return hit;
 			// Album search can miss an album outright while its tracks still come up
 			// in song search, and each track names the album it belongs to. A track's
 			// collectionViewUrl opens on that track, so look the album itself up.
-			return itunesSearch(title, artist, "song").then(function (songs) {
+			return itunesSearch(title, artist, "song", country).then(function (songs) {
 				var viaTrack = pickApple(songs, "collectionName", "collectionViewUrl", title, artist);
-				if (!viaTrack) return null;
-				return itunesJsonp(viaTrack.albumId, "album").then(function (d) {
+				if (!viaTrack) return searchAppleViaArtist(title, artist, "album", "collectionName", "collectionViewUrl", null, country);
+				return itunesJsonp(viaTrack.albumId, "album", null, country).then(function (d) {
 					return pickApple(d.results || [], "collectionName", "collectionViewUrl", title, artist);
 				});
 			});
 		}).catch(function () { return null; });
+	}
+
+	// Spotify gives the names a release has in its home market, so a Japanese record
+	// comes as "マスク" from "アルファベータ vs. ラムダ" while the US Apple store calls it
+	// "Mask" from "Alpha-beta vs. Lambda" — no title check can bridge that. The local
+	// storefront uses the same names as Spotify and the same IDs as the US one, so
+	// search there and then look the ID up in the US store.
+	function localStorefronts(text) {
+		if (/[\uac00-\ud7af\u1100-\u11ff]/.test(text)) return ["kr"];
+		if (/[\u3040-\u30ff]/.test(text)) return ["jp"];
+		if (/[\u3400-\u9fff]/.test(text)) return ["jp", "tw", "hk"];
+		return [];
+	}
+
+	function inUsStore(hit, type) {
+		var id = type === "album" ? hit.albumId : hit.trackId;
+		if (!id) return Promise.resolve(hit);
+		return itunesJsonp(id, type === "album" ? "album" : "song").then(function (d) {
+			var urlField = type === "album" ? "collectionViewUrl" : "trackViewUrl";
+			var us = (d.results || []).filter(function (r) {
+				return r[urlField] && (type === "album" ? r.collectionId === id : r.trackId === id);
+			})[0];
+			// Not sold in the US: the local store's link still opens in Apple Music.
+			if (!us) return hit;
+			return {
+				url: us[urlField],
+				trackId: us.trackId,
+				albumId: us.collectionId,
+				album: us.collectionName,
+				title: type === "album" ? us.collectionName : us.trackName,
+				artist: us.artistName,
+				artwork: us.artworkUrl100 ? us.artworkUrl100.replace("100x100bb", "300x300bb") : hit.artwork
+			};
+		}).catch(function () { return hit; });
+	}
+
+	function searchApple(title, artist, type, prefer) {
+		return searchAppleIn(title, artist, type, prefer).then(function (hit) {
+			if (hit) return hit;
+			var stores = localStorefronts(title + " " + (artist || ""));
+			function next(i) {
+				if (i >= stores.length) return null;
+				return searchAppleIn(title, artist, type, prefer, stores[i]).then(function (local) {
+					return local ? inUsStore(local, type) : next(i + 1);
+				});
+			}
+			return next(0);
+		});
 	}
 
 	function spotifySearchUrl(title, artist) {
@@ -293,13 +414,18 @@
 
 	function buildTarget(targetService, meta, type) {
 		if (targetService === "apple") {
-			return searchApple(meta.title, meta.artist, type).then(function (hit) {
+			return searchApple(meta.title, meta.artist, type, { album: meta.album, durationMs: meta.durationMs }).then(function (hit) {
 				var fallbackUrl = "https://music.apple.com/search#" + encodeURIComponent(meta.artist ? meta.title + " " + meta.artist : meta.title);
 				return targetResult("apple", hit, fallbackUrl, meta);
 			});
 		}
 		if (targetService === "spotify") {
 			return searchSpotify(meta.title, meta.artist, type).then(function (hit) {
+				if (hit) return hit;
+				return localAppleNames(meta).then(function (local) {
+					return local ? searchSpotify(local.title, local.artist, type) : null;
+				});
+			}).then(function (hit) {
 				return targetResult("spotify", hit, spotifySearchUrl(meta.title, meta.artist), meta);
 			});
 		}
