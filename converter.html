@@ -373,6 +373,12 @@
 					esc(SVC[t.service].name) + ' search for the title &amp; artist instead.</div>';
 			}
 		}
+		var urls = {};
+		[source].concat(targets).forEach(function (s) { urls[s.service] = s.url; });
+		if (urls.spotify && urls.apple) {
+			html += '<div class="cx-both"><button class="cx-btn copy" data-url="' +
+				esc(urls.spotify + "\n\n" + urls.apple) + '">Copy Spotify + Apple Music links</button></div>';
+		}
 		html += '</div>';
 		statusEl.innerHTML = html;
 		wireCopyButtons();
